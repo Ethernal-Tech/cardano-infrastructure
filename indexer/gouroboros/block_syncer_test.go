@@ -212,7 +212,7 @@ func TestSyncer_RollForwardCallback_ConnectionNil(t *testing.T) {
 
 	syncer := NewBlockSyncer(&BlockSyncerConfig{}, nil, hclog.NewNullLogger())
 
-	err := syncer.rollForwardCallback(chainsync.CallbackContext{}, 10, byron.ByronMainBlockHeader{}, chainsync.Tip{})
+	err := syncer.rollForward(nil, byron.ByronMainBlockHeader{}, chainsync.Tip{})
 	require.NotNil(t, err)
 }
 

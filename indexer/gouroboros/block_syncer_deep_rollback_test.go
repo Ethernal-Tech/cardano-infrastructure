@@ -1,6 +1,7 @@
 package gouroboros
 
 import (
+	"context"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -172,7 +173,7 @@ func TestSyncer_DeepRollback_ConnectionFailure_RetriesLatestPoint(t *testing.T) 
 	// syncExecute holds the syncer lock while calling Reset, so the connection is closed directly
 	handler.afterReset = func(attempt int) {
 		if attempt <= failedAttempts {
-			_ = syncer.connection.Close()
+			_ = syncer.connection.Close(context.Background())
 		}
 	}
 
