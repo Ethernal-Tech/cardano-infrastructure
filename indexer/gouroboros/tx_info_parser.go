@@ -29,7 +29,10 @@ func ParseTxInfo(rawTx []byte, full bool) (indexer.TxInfo, error) {
 		if libOutputs := gtx.Outputs(); len(libOutputs) > 0 {
 			txOutputs = make([]*indexer.TxOutput, len(libOutputs))
 			for j, out := range libOutputs {
-				txOutputs[j] = createTxOutput(0, out)
+				txOutputs[j], err = createTxOutput(0, out)
+				if err != nil {
+					return indexer.TxInfo{}, fmt.Errorf("failed to parse tx output %d: %w", j, err)
+				}
 			}
 		}
 
@@ -44,11 +47,16 @@ func ParseTxInfo(rawTx []byte, full bool) (indexer.TxInfo, error) {
 		}
 	}
 
+	fee, err := bigIntToUint64(gtx.Fee())
+	if err != nil {
+		return indexer.TxInfo{}, fmt.Errorf("failed to parse tx fee: %w", err)
+	}
+
 	return indexer.TxInfo{
-		Hash:     gtx.Hash(),
+		Hash:     gtx.Hash().String(),
 		TTL:      gtx.TTL(),
 		MetaData: metadata,
-		Fee:      gtx.Fee(),
+		Fee:      fee,
 		IsValid:  gtx.IsValid(),
 		Inputs:   txInputs,
 		Outputs:  txOutputs,

@@ -1,6 +1,7 @@
 package gouroboros
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -21,6 +22,8 @@ import (
 const (
 	ProtocolTCP  = "tcp"
 	ProtocolUnix = "unix"
+
+	connectionCloseTimeout = 30 * time.Second
 
 	syncStartTriesDefault = 4
 )
@@ -135,15 +138,25 @@ func (bs *BlockSyncerImpl) syncExecute() error {
 		return err
 	}
 
-	// create connection on top of the established one
-	connection, err := ouroboros.NewConnection(
+	// create connection on top of the established one.
+	// The roll forward callback gets its connection from this closure rather than from bs.connection:
+	// Connection.Close waits for running callbacks, and Close is called with bs.lock held,
+	// so a callback that took bs.lock would deadlock the reconnect.
+	// The callback runs only after Sync below, by which time connection is assigned.
+	var connection *ouroboros.Connection
+
+	connection, err = ouroboros.NewConnection(
 		ouroboros.WithConnection(conn),
 		ouroboros.WithNetworkMagic(bs.config.NetworkMagic),
 		ouroboros.WithNodeToNode(true),
 		ouroboros.WithKeepAlive(bs.config.KeepAlive),
 		ouroboros.WithChainSyncConfig(chainsync.NewConfig(
 			chainsync.WithRollBackwardFunc(bs.rollBackwardCallback),
-			chainsync.WithRollForwardFunc(bs.rollForwardCallback),
+			chainsync.WithRollForwardFunc(func(
+				ctx chainsync.CallbackContext, blockType uint, blockInfo any, tip chainsync.Tip,
+			) error {
+				return bs.rollForward(connection, blockInfo, tip)
+			}),
 		)),
 	)
 	if err != nil {
@@ -177,7 +190,7 @@ func (bs *BlockSyncerImpl) syncExecute() error {
 
 	if err := connection.ChainSync().Client.Sync([]common.Point{blockPointLedger}); err != nil {
 		// only an explicit rejection by the node is reported, other errors retry the same point
-		if errors.Is(err, chainsync.IntersectNotFoundError) {
+		if errors.Is(err, chainsync.ErrIntersectNotFound) {
 			if handler, ok := bs.blockHandler.(indexer.IntersectNotFoundHandler); ok {
 				handler.IntersectNotFound(blockPoint)
 			}
@@ -210,17 +223,13 @@ func (bs *BlockSyncerImpl) rollBackwardCallback(
 	return bs.blockHandler.RollBackward(blockPoint)
 }
 
-func (bs *BlockSyncerImpl) rollForwardCallback(
-	ctx chainsync.CallbackContext, blockType uint, blockInfo interface{}, tip chainsync.Tip,
+func (bs *BlockSyncerImpl) rollForward(
+	conn *ouroboros.Connection, blockInfo any, tip chainsync.Tip,
 ) error {
 	blockHeader, ok := blockInfo.(ledger.BlockHeader)
 	if !ok {
 		return errors.New("failed to get block header with gouroboros")
 	}
-
-	bs.lock.Lock()
-	conn := bs.connection
-	bs.lock.Unlock()
 
 	if conn == nil {
 		return errors.New("failed to get block transactions: no connection")
@@ -232,7 +241,7 @@ func (bs *BlockSyncerImpl) rollForwardCallback(
 
 	return bs.blockHandler.RollForward(indexer.BlockHeader{
 		Slot:   blockHeader.SlotNumber(),
-		Hash:   indexer.NewHashFromHexString(blockHeader.Hash()),
+		Hash:   indexer.Hash(blockHeader.Hash()),
 		Number: blockHeader.BlockNumber(),
 		EraID:  blockHeader.Era().Id,
 	}, newBlockTxsRetrieverImpl(conn, bs.logger))
@@ -277,11 +286,14 @@ func (bs *BlockSyncerImpl) closeConnectionNoLock() {
 	if oldConn := bs.connection; oldConn != nil {
 		bs.logger.Debug("Closing old connection")
 
-		if err := oldConn.Close(); err != nil { // close previous connection
+		// Close waits for the connection's goroutines and callbacks to finish (its error channel is closed by then).
+		// The timeout bounds how long bs.lock is held if a callback hangs; shutdown still proceeds after it.
+		ctx, cancel := context.WithTimeout(context.Background(), connectionCloseTimeout)
+		defer cancel()
+
+		if err := oldConn.Close(ctx); err != nil { // close previous connection
 			bs.logger.Warn("Error while closing previous connection", "err", err)
 		} else {
-			<-oldConn.ErrorChan() // error channel will be closed after connection closing is done!
-
 			bs.logger.Debug("Old connection has been closed")
 		}
 	}

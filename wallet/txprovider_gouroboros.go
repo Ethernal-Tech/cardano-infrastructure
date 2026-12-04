@@ -6,17 +6,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"sync"
 	"time"
 
 	gouroboros "github.com/blinklabs-io/gouroboros"
 	gcbor "github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/protocol/localstatequery"
 	"github.com/blinklabs-io/gouroboros/protocol/localtxsubmission"
 	"github.com/fxamacker/cbor/v2"
 	"github.com/hashicorp/go-hclog"
 )
+
+const connectionCloseTimeout = 30 * time.Second
 
 type txProviderGoUroBorosConfig struct {
 	networkMagic    uint32
@@ -99,7 +103,12 @@ func (b *TxProviderGoUroBoros) Dispose() {
 	defer b.lock.Unlock()
 
 	if b.connection != nil {
-		b.connection.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), connectionCloseTimeout)
+		defer cancel()
+
+		if err := b.connection.Close(ctx); err != nil {
+			b.config.logger.Warn("Error while closing connection", "err", err)
+		}
 	}
 }
 
@@ -154,18 +163,28 @@ func (b *TxProviderGoUroBoros) GetUtxos(ctx context.Context, addr string) ([]Utx
 				policyID := policyIDRaw.String()
 
 				for _, asset := range assets.Assets(policyIDRaw) {
+					amount, err := bigIntToUint64(assets.Asset(policyIDRaw, asset))
+					if err != nil {
+						return nil, fmt.Errorf("utxo %s#%d asset %s.%x: %w", key.Hash, key.Idx, policyID, asset, err)
+					}
+
 					tokens = append(tokens, TokenAmount{
 						Token:  NewToken(policyID, string(asset)),
-						Amount: assets.Asset(policyIDRaw, asset),
+						Amount: amount,
 					})
 				}
 			}
 		}
 
+		amount, err := bigIntToUint64(val.Amount())
+		if err != nil {
+			return nil, fmt.Errorf("utxo %s#%d amount: %w", key.Hash, key.Idx, err)
+		}
+
 		res = append(res, Utxo{
 			Hash:   key.Hash.String(),
 			Index:  uint32(key.Idx),
-			Amount: val.Amount(),
+			Amount: amount,
 			Tokens: tokens,
 		})
 	}
@@ -355,29 +374,27 @@ func convertUroBorosProtocolParameters(ps localstatequery.CurrentProtocolParamsR
 		pp := ProtocolParameters{
 			ProtocolVersion: NewProtocolParametersVersion(
 				uint64(gupp.ProtocolVersion.Major), uint64(gupp.ProtocolVersion.Minor)),
-			MaxBlockHeaderSize:   uint64(gupp.MaxBlockHeaderSize),
-			MaxBlockBodySize:     uint64(gupp.MaxBlockBodySize),
-			MaxTxSize:            uint64(gupp.MaxTxSize),
-			TxFeeFixed:           uint64(gupp.MinFeeB),
-			TxFeePerByte:         uint64(gupp.MinFeeA),
-			StakeAddressDeposit:  uint64(gupp.KeyDeposit),
-			StakePoolDeposit:     uint64(gupp.PoolDeposit),
-			MinPoolCost:          gupp.MinPoolCost,
-			PoolRetireMaxEpoch:   uint64(gupp.MaxEpoch),
-			StakePoolTargetNum:   uint64(gupp.NOpt),
-			PoolPledgeInfluence:  a0,
-			MonetaryExpansion:    rho,
-			TreasuryCut:          tau,
-			CollateralPercentage: uint64(gupp.CollateralPercentage),
-			ExecutionUnitPrices:  NewProtocolParametersPriceMemorySteps(priceMem, priceSteps),
-			UtxoCostPerByte:      gupp.AdaPerUtxoByte,
-			MaxTxExecutionUnits: NewProtocolParametersMemorySteps(
-				uint64(gupp.MaxTxExUnits.Mem), uint64(gupp.MaxTxExUnits.Steps)),
-			MaxBlockExecutionUnits: NewProtocolParametersMemorySteps(
-				uint64(gupp.MaxBlockExUnits.Mem), uint64(gupp.MaxBlockExUnits.Steps)),
-			MaxCollateralInputs: uint64(gupp.MaxCollateralInputs),
-			MaxValueSize:        uint64(gupp.MaxValueSize),
-			CostModels:          map[string][]int64{},
+			MaxBlockHeaderSize:     uint64(gupp.MaxBlockHeaderSize),
+			MaxBlockBodySize:       uint64(gupp.MaxBlockBodySize),
+			MaxTxSize:              uint64(gupp.MaxTxSize),
+			TxFeeFixed:             uint64(gupp.MinFeeB),
+			TxFeePerByte:           uint64(gupp.MinFeeA),
+			StakeAddressDeposit:    uint64(gupp.KeyDeposit),
+			StakePoolDeposit:       uint64(gupp.PoolDeposit),
+			MinPoolCost:            gupp.MinPoolCost,
+			PoolRetireMaxEpoch:     uint64(gupp.MaxEpoch),
+			StakePoolTargetNum:     uint64(gupp.NOpt),
+			PoolPledgeInfluence:    a0,
+			MonetaryExpansion:      rho,
+			TreasuryCut:            tau,
+			CollateralPercentage:   uint64(gupp.CollateralPercentage),
+			ExecutionUnitPrices:    NewProtocolParametersPriceMemorySteps(priceMem, priceSteps),
+			UtxoCostPerByte:        gupp.AdaPerUtxoByte,
+			MaxTxExecutionUnits:    newMemoryStepsFromExUnits(gupp.MaxTxExUnits),
+			MaxBlockExecutionUnits: newMemoryStepsFromExUnits(gupp.MaxBlockExUnits),
+			MaxCollateralInputs:    uint64(gupp.MaxCollateralInputs),
+			MaxValueSize:           uint64(gupp.MaxValueSize),
+			CostModels:             map[string][]int64{},
 			PoolVotingThresholds: &PoolVotingThresholds{
 				CommitteeNoConfidence: toFloat64(gupp.PoolVotingThresholds.CommitteeNoConfidence),
 				CommitteeNormal:       toFloat64(gupp.PoolVotingThresholds.CommitteeNormal),
@@ -421,30 +438,28 @@ func convertUroBorosProtocolParameters(ps localstatequery.CurrentProtocolParamsR
 		tau, _ := gupp.Tau.Float64()
 
 		pp := ProtocolParameters{
-			ProtocolVersion:      NewProtocolParametersVersion(uint64(gupp.ProtocolMajor), uint64(gupp.ProtocolMinor)),
-			MaxBlockHeaderSize:   uint64(gupp.MaxBlockHeaderSize),
-			MaxBlockBodySize:     uint64(gupp.MaxBlockBodySize),
-			MaxTxSize:            uint64(gupp.MaxTxSize),
-			TxFeeFixed:           uint64(gupp.MinFeeB),
-			TxFeePerByte:         uint64(gupp.MinFeeA),
-			StakeAddressDeposit:  uint64(gupp.KeyDeposit),
-			StakePoolDeposit:     uint64(gupp.PoolDeposit),
-			MinPoolCost:          gupp.MinPoolCost,
-			PoolRetireMaxEpoch:   uint64(gupp.MaxEpoch),
-			StakePoolTargetNum:   uint64(gupp.NOpt),
-			PoolPledgeInfluence:  a0,
-			MonetaryExpansion:    rho,
-			TreasuryCut:          tau,
-			CollateralPercentage: uint64(gupp.CollateralPercentage),
-			ExecutionUnitPrices:  NewProtocolParametersPriceMemorySteps(priceMem, priceSteps),
-			UtxoCostPerByte:      gupp.AdaPerUtxoByte,
-			MaxTxExecutionUnits: NewProtocolParametersMemorySteps(
-				uint64(gupp.MaxTxExUnits.Mem), uint64(gupp.MaxTxExUnits.Steps)),
-			MaxBlockExecutionUnits: NewProtocolParametersMemorySteps(
-				uint64(gupp.MaxBlockExUnits.Mem), uint64(gupp.MaxBlockExUnits.Steps)),
-			MaxCollateralInputs: uint64(gupp.MaxCollateralInputs),
-			MaxValueSize:        uint64(gupp.MaxValueSize),
-			CostModels:          map[string][]int64{},
+			ProtocolVersion:        NewProtocolParametersVersion(uint64(gupp.ProtocolMajor), uint64(gupp.ProtocolMinor)),
+			MaxBlockHeaderSize:     uint64(gupp.MaxBlockHeaderSize),
+			MaxBlockBodySize:       uint64(gupp.MaxBlockBodySize),
+			MaxTxSize:              uint64(gupp.MaxTxSize),
+			TxFeeFixed:             uint64(gupp.MinFeeB),
+			TxFeePerByte:           uint64(gupp.MinFeeA),
+			StakeAddressDeposit:    uint64(gupp.KeyDeposit),
+			StakePoolDeposit:       uint64(gupp.PoolDeposit),
+			MinPoolCost:            gupp.MinPoolCost,
+			PoolRetireMaxEpoch:     uint64(gupp.MaxEpoch),
+			StakePoolTargetNum:     uint64(gupp.NOpt),
+			PoolPledgeInfluence:    a0,
+			MonetaryExpansion:      rho,
+			TreasuryCut:            tau,
+			CollateralPercentage:   uint64(gupp.CollateralPercentage),
+			ExecutionUnitPrices:    NewProtocolParametersPriceMemorySteps(priceMem, priceSteps),
+			UtxoCostPerByte:        gupp.AdaPerUtxoByte,
+			MaxTxExecutionUnits:    newMemoryStepsFromExUnits(gupp.MaxTxExUnits),
+			MaxBlockExecutionUnits: newMemoryStepsFromExUnits(gupp.MaxBlockExUnits),
+			MaxCollateralInputs:    uint64(gupp.MaxCollateralInputs),
+			MaxValueSize:           uint64(gupp.MaxValueSize),
+			CostModels:             map[string][]int64{},
 		}
 
 		for scriptIndx, values := range gupp.CostModels {
@@ -455,4 +470,35 @@ func convertUroBorosProtocolParameters(ps localstatequery.CurrentProtocolParamsR
 	default:
 		return nil, errors.New("invalid current protocol parameters")
 	}
+}
+
+// newMemoryStepsFromExUnits converts gouroboros execution units, which are int64 for
+// overflow-checked accumulation but rejected when negative by the ledger decoder.
+func newMemoryStepsFromExUnits(u lcommon.ExUnits) ProtocolParametersMemorySteps {
+	var memory, steps uint64
+
+	if u.Memory > 0 {
+		memory = uint64(u.Memory)
+	}
+
+	if u.Steps > 0 {
+		steps = uint64(u.Steps)
+	}
+
+	return NewProtocolParametersMemorySteps(memory, steps)
+}
+
+// bigIntToUint64 converts a ledger amount to uint64. Cardano coin and output
+// asset quantities are uint64 on the wire, so nil, negative or oversized
+// values indicate malformed data and are rejected instead of truncated.
+func bigIntToUint64(v *big.Int) (uint64, error) {
+	if v == nil {
+		return 0, errors.New("missing amount")
+	}
+
+	if !v.IsUint64() {
+		return 0, fmt.Errorf("amount %s out of uint64 range", v)
+	}
+
+	return v.Uint64(), nil
 }
